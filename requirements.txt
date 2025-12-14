@@ -1,5 +1,7 @@
+numpy
 fastapi
 uvicorn[standard]
 openai>=1.0.0
 requests
 pydantic>=2.0.0
+
