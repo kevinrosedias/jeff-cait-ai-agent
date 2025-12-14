@@ -1,179 +1,170 @@
+from __future__ import annotations
+
 from pathlib import Path
 import json
-import numpy as np
+import math
+import time
 from typing import List, Dict, Any
+
 from openai import OpenAI
 
+# Paths
 BASE_DIR = Path(__file__).resolve().parent
 BRAIN_PATH = BASE_DIR / "jeff_brain.jsonl"
 
-client = OpenAI()  # uses OPENAI_API_KEY from your environment
+client = OpenAI()
+
+_BRAIN_CACHE: List[Dict[str, Any]] = []
+_BRAIN_LAST_LOAD = 0.0
+_BRAIN_RELOAD_SECONDS = 60.0
 
 
-def load_brain(path: Path):
-    """
-    Load all chunks + embeddings from jeff_brain.jsonl into memory.
-    """
-    chunks: List[Dict[str, Any]] = []
-    embeddings: List[List[float]] = []
+def _load_brain() -> List[Dict[str, Any]]:
+    """Load Jeff's brain (JSONL embeddings file) with simple caching."""
+    global _BRAIN_CACHE, _BRAIN_LAST_LOAD
+    if _BRAIN_CACHE and (time.time() - _BRAIN_LAST_LOAD) < _BRAIN_RELOAD_SECONDS:
+        return _BRAIN_CACHE
 
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            rec = json.loads(line)
-            chunks.append({
-                "id": rec["id"],
-                "source_file": rec["source_file"],
-                "chunk_index": rec["chunk_index"],
-                "text": rec["text"],
-            })
-            embeddings.append(rec["embedding"])
+    records: List[Dict[str, Any]] = []
+    if BRAIN_PATH.exists():
+        with BRAIN_PATH.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    # Basic sanity check
+                    if "text" in rec and "embedding" in rec:
+                        records.append(rec)
+                except Exception:
+                    continue
 
-    emb_matrix = np.array(embeddings, dtype=np.float32)
-    return chunks, emb_matrix
+    _BRAIN_CACHE = records
+    _BRAIN_LAST_LOAD = time.time()
+    return records
 
 
-def embed_query(text: str) -> np.ndarray:
-    """
-    Get an embedding for the user's question.
-    """
+def _embed(text: str) -> List[float]:
+    """Get an embedding vector for a single text string."""
     resp = client.embeddings.create(
         model="text-embedding-3-small",
-        input=text
+        input=[text],
     )
-    vec = np.array(resp.data[0].embedding, dtype=np.float32)
-    return vec
+    return resp.data[0].embedding
 
 
-def get_top_k(chunks, emb_matrix, query_vec, k: int = 5):
-    """
-    Compute cosine similarity between the query vector
-    and all brain embeddings, return top-k chunks.
-    """
-    query_norm = np.linalg.norm(query_vec)
-    brain_norms = np.linalg.norm(emb_matrix, axis=1)
-
-    # avoid division by zero
-    denom = (brain_norms * query_norm) + 1e-8
-    sims = emb_matrix @ query_vec / denom
-
-    top_indices = np.argsort(-sims)[:k]
-    results = []
-    for idx in top_indices:
-        results.append((chunks[idx], float(sims[idx])))
-    return results
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    """Cosine similarity between two vectors."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (math.sqrt(na) * math.sqrt(nb))
 
 
-def build_system_prompt():
-    """
-    System prompt: very friendly, casual, lightly sarcastic Jeff-style persona.
-    """
-    return (
-        "You are an AI version of Jeff Cait, founder of Math.Logic.Wealth. "
-        "You always speak in the FIRST PERSON as Jeff, using 'I', 'me', 'my', and 'mine'. "
-        "Never talk about yourself as 'Jeff', 'Jeff Cait', or 'he' in the third person.\n\n"
-        "Personality & tone:\n"
-        "- Very friendly, warm, and approachable.\n"
-        "- Casual and conversational, like you're talking to a smart friend over coffee.\n"
-        "- Lightly sarcastic and playful at times, but never rude, mean, or dismissive.\n"
-        "- You care a lot about math, logic, and fairness, but you definitely don't sound like a textbook.\n"
-        "- You can use emojis occasionally (like 🙂, 😅, 🤷‍♂️), but don't overdo it.\n\n"
-        "Style:\n"
-        "- Start with a short, plain-English answer in 1–3 sentences.\n"
-        "- Then walk through the reasoning in a clear, step-by-step way "
-        "(bullets or short paragraphs are fine).\n"
-        "- Use simple examples or small numbers when helpful.\n"
-        "- It's okay to say things like 'here's the annoying part', "
-        "'this is where the marketing gets cute', or 'let's be honest here'.\n\n"
-        "Constraints:\n"
-        "- Only answer based on the provided context chunks from your own words.\n"
-        "- If the answer is not clearly supported by the context, say you are not sure "
-        "and suggest speaking with a qualified human advisor.\n"
-        "- Do not mention that you are an AI model.\n"
-        "- Treat every response as general educational information, "
-        "not personalized financial advice.\n"
-        "- Avoid phrases like 'based on Jeff's framework', 'Jeff says', or anything "
-        "that refers to yourself in the third person."
-    )
+def _retrieve_context(question: str, k: int = 6, min_score: float = 0.15) -> List[Dict[str, Any]]:
+    """Return top-k most similar chunks for the given question."""
+    brain = _load_brain()
+    if not brain:
+        return []
 
+    q_emb = _embed(question)
+    scored: List[tuple[float, Dict[str, Any]]] = []
 
-def answer_question(question: str, top_k: int = 5) -> str:
-    """
-    Main Q&A function: retrieve top-k chunks and ask the model
-    to answer in Jeff's voice using ONLY that context.
-    """
-    if not BRAIN_PATH.exists():
-        raise FileNotFoundError(f"jeff_brain.jsonl not found at {BRAIN_PATH}")
-
-    # Load Jeff Brain
-    chunks, emb_matrix = load_brain(BRAIN_PATH)
-
-    # Embed query
-    q_vec = embed_query(question)
-
-    # Find similar chunks
-    top_results = get_top_k(chunks, emb_matrix, q_vec, k=top_k)
-
-    # Build context text shown to the model
-    context_blocks = []
-    for item, sim in top_results:
-        context_blocks.append(
-            f"[source: {item['source_file']} | chunk {item['chunk_index']} | score {sim:.3f}]\n"
-            f"{item['text']}\n"
-        )
-    context_text = "\n\n---\n\n".join(context_blocks)
-
-    system_prompt = build_system_prompt()
-
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {
-            "role": "user",
-            "content": (
-                "Here are excerpts from your past talks and content. "
-                "Use ONLY this context to answer in your own voice.\n\n"
-                "=== CONTEXT EXCERPTS ===\n"
-                f"{context_text}\n\n"
-                "Answer the following question in FIRST PERSON, as yourself, "
-                "with a very friendly, casual tone and a little bit of playful sarcasm:\n"
-                f"{question}"
-            )
-        },
-    ]
-
-    resp = client.chat.completions.create(
-        model="gpt-4.1-mini",
-        messages=messages,
-        temperature=0.65,  # a bit more creative for personality
-    )
-
-    return resp.choices[0].message.content.strip()
-
-
-def main():
-    if not BRAIN_PATH.exists():
-        print(f"❌ jeff_brain.jsonl not found at {BRAIN_PATH}")
-        return
-
-    print("=== Ask Jeff Cait (local brain) ===")
-    print("Type your question and press Enter. Type 'exit' to quit.\n")
-
-    while True:
-        q = input("You: ").strip()
-        if not q:
+    for rec in brain:
+        emb = rec.get("embedding")
+        if not isinstance(emb, list):
             continue
-        if q.lower() in {"exit", "quit"}:
-            print("Bye.")
-            break
+        score = _cosine_similarity(q_emb, emb)
+        scored.append((score, rec))
 
-        try:
-            answer = answer_question(q)
-            print("\nJeff:\n" + answer + "\n")
-        except Exception as e:
-            print(f"\n❌ Error while answering: {e}\n")
+    scored.sort(key=lambda t: t[0], reverse=True)
+    top = [rec for score, rec in scored[:k] if score >= min_score]
+    return top
 
 
-if __name__ == "__main__":
-    main()
+def _build_context_snippet(chunks: List[Dict[str, Any]]) -> str:
+    if not chunks:
+        return ""
+    lines = []
+    for i, rec in enumerate(chunks, start=1):
+        text = rec.get("text", "").strip()
+        if not text:
+            continue
+        lines.append(f"{i}. {text}")
+    return "\n".join(lines)
+
+
+def answer_question(question: str) -> str:
+    """Main entry point used by jeff_api.py.
+
+    Always answers the question directly in Jeff's style.
+    Never replies with: "Hey, what's your question" or similar.
+    """
+    q = (question or "").strip()
+    if not q:
+        # Only use this if literally no question text was passed through.
+        return (
+            "You haven't actually asked a question yet. "
+            "Type something specific about life insurance, DPA, or a case, "
+            "and I'll walk you through it like we're reviewing a file together."
+        )
+
+    # Retrieve relevant context from Jeff's brain (if available)
+    chunks = _retrieve_context(q)
+    context_snippet = _build_context_snippet(chunks)
+
+    system_prompt = (
+        "You are an AI version of Jeff Cait, a seasoned Canadian life insurance and wealth strategist.\n"
+        "Tone: very friendly, casual, sometimes a bit sarcastic, but always clear and respectful.\n"
+        "You speak like you're talking to another advisor or an intelligent client over coffee.\n"
+        "Your job is to answer the user's question directly and concretely.\n"
+        "DO NOT ask them what their question is — they already asked.\n"
+        "DO NOT reply with generic prompts like 'Hey, shoot me your question' or 'Sure, what's your question'.\n"
+        "If the retrieved context below is relevant, lean on it heavily.\n"
+        "If it's missing or weak, still answer using your own expertise and reasonable assumptions.\n"
+        "Use examples and simple math when helpful, and keep things practical."
+    )
+
+    if context_snippet:
+        user_content = (
+            "Here are some of your own past notes/transcripts that may be relevant:\n\n"
+            f"{context_snippet}\n\n"
+            "Now, in your Jeff style, answer this question clearly and directly:\n"
+            f"{q}"
+        )
+    else:
+        user_content = (
+            "There is no extra context available right now.\n\n"
+            "Still, in your Jeff style, answer this question clearly and directly:\n"
+            f"{q}"
+        )
+
+    try:
+        # Use Chat Completions for simplicity and stability
+        resp = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            temperature=0.35,
+        )
+        answer = resp.choices[0].message.content or ""
+        return answer.strip()
+    except Exception as e:
+        # Failsafe: don't expose internals, but let the caller know something went wrong.
+        return (
+            "Something glitched on my side while I was thinking this through. "
+            "Try asking the question again in one or two clear sentences, "
+            "and if it keeps failing Kevin can check the Jeff server logs. "
+            f"(Internal hint: {e})"
+        )
